@@ -1,1 +1,729 @@
+name: Build Native APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: 'Skyline Job ID'
+        required: true
+        type: string
+      base_filename:
+        description: 'Base ZIP filename'
+        required: true
+        type: string
+      callback_url:
+        description: 'Callback URL (harus absolut & publik)'
+        required: false
+        type: string
+      uid:
+        description: 'UID akun owner (otomatis dari server — PRD #1)'
+        required: false
+        type: string
+      app_name:
+        description: 'Nama aplikasi'
+        required: false
+        type: string
+      app_sub:
+        description: 'Subtitle aplikasi'
+        required: false
+        type: string
+      setup_badge:
+        description: 'Setup Badge text'
+        required: false
+        type: string
+      accent:
+        description: 'Accent Color 1 (hex, contoh #1565C0)'
+        required: false
+        type: string
+      accent2:
+        description: 'Accent Color 2 (hex, contoh #0D47A1)'
+        required: false
+        type: string
+      theme:
+        description: 'Tema icon preset (default/whatsapp/instagram/youtube/telegram)'
+        required: false
+        type: string
+      icon_url:
+        description: 'URL icon custom hasil upload user (PRD #3) — fallback bila icon_path kosong'
+        required: false
+        type: string
+      icon_path:
+        description: 'Path icon custom di repo builder (dikirim server via GitHub API — JALUR UTAMA)'
+        required: false
+        type: string
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Notify server — build started
+        run: |
+          [ -z "${{ inputs.callback_url }}" ] && exit 0
+          curl -s -X POST "${{ inputs.callback_url }}" \
+            -H "Content-Type: application/json" \
+            -d "{\"job_id\":\"${{ inputs.job_id }}\",\"status\":\"running\",\"log_lines\":[\"[GITHUB] Runner aktif — setup JDK...\"]}" || true
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Download Base ZIP from repo
+        run: |
+          BASE_PATH="native/${{ inputs.base_filename }}"
+          if [ ! -f "$BASE_PATH" ]; then
+            echo "Base ZIP tidak ditemukan di: $BASE_PATH"
+            exit 1
+          fi
+          mkdir -p build_workspace
+          cp "$BASE_PATH" build_workspace/base.zip
+
+      - name: Extract Base ZIP
+        working-directory: build_workspace
+        run: |
+          unzip -q base.zip -d project
+          ls -la project/
+
+      - name: Detect project root
+        id: detect
+        working-directory: build_workspace
+        run: |
+          GRADLEW_PATH=$(find project -name "gradlew" -maxdepth 5 | head -1)
+          if [ -z "$GRADLEW_PATH" ]; then
+            echo "Tidak ditemukan gradlew"
+            exit 1
+          fi
+          SUBDIR=$(dirname "$GRADLEW_PATH")
+          echo "root=build_workspace/$SUBDIR" >> "$GITHUB_OUTPUT"
+
+      # ── PRD #5 — Cache dependency Gradle ────────────────────────────────
+      # Build ke-2 dst. tidak download ulang dependency (target < 60 detik).
+      # Key = hash file gradle → dependency berubah = cache otomatis diperbarui.
+      - name: Cache Gradle dependencies & wrapper
+        id: gradle-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('build_workspace/**/*.gradle', 'build_workspace/**/*.gradle.kts', 'build_workspace/**/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      # ── PRD #2 — Inject nama app + branding (XML-safe, via env → python) ─
+      - name: Inject app name & branding ke resources
+        env:
+          PROJECT_ROOT: ${{ steps.detect.outputs.root }}
+          APP_NAME: ${{ inputs.app_name }}
+          APP_SUB: ${{ inputs.app_sub }}
+          SETUP_BADGE: ${{ inputs.setup_badge }}
+          ACCENT: ${{ inputs.accent }}
+          ACCENT2: ${{ inputs.accent2 }}
+        run: |
+          python3 - <<'PYEOF'
+          import os, re, glob
+
+          root     = os.environ.get('PROJECT_ROOT', '')
+          app_name = (os.environ.get('APP_NAME') or '').strip()
+          app_sub  = (os.environ.get('APP_SUB') or '').strip()
+          badge    = (os.environ.get('SETUP_BADGE') or '').strip()
+          accent   = (os.environ.get('ACCENT') or '').strip()
+          accent2  = (os.environ.get('ACCENT2') or '').strip()
+
+          if not root or not os.path.isdir(root):
+              raise SystemExit('PROJECT_ROOT tidak valid: %r' % root)
+          if not app_name:
+              print('[BRANDING] APP_NAME kosong — skip')
+              raise SystemExit(0)
+
+          def esc(s):
+              return s.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+
+          def read(p):
+              with open(p, encoding='utf-8') as f:
+                  return f.read()
+
+          def write(p, s):
+              with open(p, 'w', encoding='utf-8') as f:
+                  f.write(s)
+
+          def patch_named_resource(path, tag, name, value):
+              """Ganti nilai <tag name="NAME">...</tag>. Return jumlah yang berubah."""
+              try:
+                  raw = read(path)
+              except Exception:
+                  return 0
+              new, n = re.subn(
+                  r'(<%s name="%s">)[^<]*(</%s>)' % (tag, re.escape(name), tag),
+                  lambda m: m.group(1) + esc(value) + m.group(2),
+                  raw)
+              if n and new != raw:
+                  write(path, new)
+              return n
+
+          changed = []
+
+          # 1) Patch app_name (dan app_sub / setup_badge) di SEMUA strings.xml
+          str_files = [p for p in glob.glob(
+              os.path.join(root, '**', 'src', 'main', 'res', 'values*', 'strings.xml'),
+              recursive=True) if os.sep + 'build' + os.sep not in p]
+          for p in sorted(str_files):
+              n = patch_named_resource(p, 'string', 'app_name', app_name)
+              if n:
+                  changed.append('app_name → %s' % p)
+              if app_sub:
+                  for key in ('app_sub', 'app_subtitle'):
+                      if patch_named_resource(p, 'string', key, app_sub):
+                          changed.append('%s → %s' % (key, p))
+              if badge:
+                  if patch_named_resource(p, 'string', 'setup_badge', badge):
+                      changed.append('setup_badge → %s' % p)
+
+          # 2) Pastikan <string name="app_name"> ADA di modul aplikasi.
+          #    Dibuat bila belum ada (dipakai label manifest — PRD #2).
+          manifests = [p for p in glob.glob(
+              os.path.join(root, '**', 'src', 'main', 'AndroidManifest.xml'),
+              recursive=True) if os.sep + 'build' + os.sep not in p]
+
+          def ensure_app_name_string(res_dir):
+              d = os.path.join(res_dir, 'values')
+              os.makedirs(d, exist_ok=True)
+              p = os.path.join(d, 'strings.xml')
+              if os.path.exists(p):
+                  try:
+                      raw = read(p)
+                  except Exception:
+                      raw = ''
+                  if 'name="app_name"' not in raw:
+                      write(p, raw.replace(
+                          '</resources>',
+                          '    <string name="app_name">%s</string>\n</resources>' % esc(app_name)))
+                      changed.append('app_name (baru) → %s' % p)
+              else:
+                  write(p, '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n'
+                           '    <string name="app_name">%s</string>\n</resources>\n' % esc(app_name))
+                  changed.append('app_name (baru) → %s' % p)
+
+          for m in manifests:
+              ensure_app_name_string(os.path.join(os.path.dirname(m), 'res'))
+
+          # 3) Manifest: label aplikasi & activity LAUNCHER dipaksa ke
+          #    @string/app_name (kalau label-nya literal ATAU nge-ref string lain).
+          #    Ini penyebab utama "nama app tidak berubah" (PRD #2).
+          def set_label_on_open_tag(tag):
+              if re.search(r'android:label\s*=\s*"[^"]*"', tag):
+                  return re.sub(r'android:label\s*=\s*"[^"]*"',
+                                'android:label="@string/app_name"', tag)
+              if tag.rstrip().endswith('/>'):
+                  return tag[:-2] + ' android:label="@string/app_name"/>'
+              return tag[:-1] + ' android:label="@string/app_name">'
+
+          for m in manifests:
+              try:
+                  raw = read(m)
+              except Exception:
+                  continue
+              out = raw
+              # tag <application ...>
+              am = re.search(r'<application\b[^>]*>', out)
+              if am:
+                  out = out[:am.start()] + set_label_on_open_tag(am.group(0)) + out[am.end():]
+              # activity / activity-alias yang punya LAUNCHER intent-filter
+              matches = list(re.finditer(r'<(activity|activity-alias)\b[^>]*>', out))
+              for act in reversed(matches):
+                  if act.group(0).rstrip().endswith('/>'):
+                      continue
+                  close = re.search(r'</%s>' % act.group(1), out[act.end():])
+                  if not close:
+                      continue
+                  block = out[act.start():act.end() + close.start()]
+                  if 'android.intent.category.LAUNCHER' not in block:
+                      continue
+                  out = out[:act.start()] + set_label_on_open_tag(act.group(0)) + out[act.end():]
+              if out != raw:
+                  write(m, out)
+                  changed.append('label manifest → %s' % m)
+
+          # 4) Accent colors — hanya patch yang sudah ada (anti regresi)
+          hexre = re.compile(r'^#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$')
+          color_map = {}
+          if hexre.match(accent):
+              color_map.update({'accent': accent, 'colorPrimary': accent,
+                                'colorAccent': accent, 'primary': accent})
+          if hexre.match(accent2):
+              color_map.update({'accent2': accent2, 'colorPrimaryDark': accent2,
+                                'primaryDark': accent2})
+          if color_map:
+              for p in sorted(set(
+                      glob.glob(os.path.join(root, '**', 'src', 'main', 'res', 'values*', 'colors.xml'), recursive=True) +
+                      glob.glob(os.path.join(root, '**', 'src', 'main', 'res', 'values*', 'themes.xml'), recursive=True) +
+                      glob.glob(os.path.join(root, '**', 'src', 'main', 'res', 'values*', 'styles.xml'), recursive=True))):
+                  if os.sep + 'build' + os.sep in p:
+                      continue
+                  for name, val in color_map.items():
+                      if patch_named_resource(p, 'color', name, val):
+                          changed.append('color %s → %s' % (name, p))
+                  # <item name="colorPrimary">#...</item> di themes/styles
+                  try:
+                      raw = read(p)
+                  except Exception:
+                      continue
+                  new = raw
+                  for name, val in color_map.items():
+                      new = re.sub(r'(<item name="%s">)[^<]*(</item>)' % re.escape(name),
+                                   lambda mm, v=val: mm.group(1) + v + mm.group(2), new)
+                  if new != raw:
+                      write(p, new)
+
+          print('[BRANDING] Nama app: "%s"' % app_name)
+          if app_sub:
+              print('[BRANDING] Subtitle: "%s"' % app_sub)
+          if badge:
+              print('[BRANDING] Badge: "%s"' % badge)
+          for c in changed:
+              print('  [PATCH] %s' % c)
+          if not changed:
+              print('[BRANDING] Tidak ada resource yang berubah.')
+          PYEOF
+
+      # ── PRD #1 — Inject UID: patch SEMUA uid.json + buat bila tidak ada ─
+      - name: Inject UID ke uid.json
+        env:
+          PROJECT_ROOT: ${{ steps.detect.outputs.root }}
+          UID_VALUE: ${{ inputs.uid }}
+        run: |
+          python3 - <<'PYEOF'
+          import os, json, glob
+
+          root = os.environ.get('PROJECT_ROOT', '')
+          uid  = (os.environ.get('UID_VALUE') or '').strip()
+
+          if not root or not os.path.isdir(root):
+              raise SystemExit('PROJECT_ROOT tidak valid: %r' % root)
+          if not uid:
+              print('[UID] UID kosong — server versi lama? Skip inject.')
+              raise SystemExit(0)
+
+          targets = [p for p in glob.glob(os.path.join(root, '**', 'uid.json'), recursive=True)
+                     if os.sep + 'build' + os.sep not in p]
+
+          patched = []
+          for p in targets:
+              try:
+                  with open(p, encoding='utf-8') as f:
+                      data = json.load(f)
+                  if not isinstance(data, dict):
+                      data = {}
+              except Exception:
+                  data = {}
+              data['uid'] = uid
+              with open(p, 'w', encoding='utf-8') as f:
+                  json.dump(data, f, indent=2)
+              patched.append(p)
+
+          if not patched:
+              # uid.json tidak ada di base project → buat di assets modul launcher
+              manifests = [p for p in glob.glob(
+                  os.path.join(root, '**', 'src', 'main', 'AndroidManifest.xml'), recursive=True)
+                  if os.sep + 'build' + os.sep not in p]
+              launcher = None
+              for m in manifests:
+                  try:
+                      if 'android.intent.category.LAUNCHER' in open(m, encoding='utf-8', errors='ignore').read():
+                          launcher = m
+                          break
+                  except Exception:
+                      pass
+              if launcher is None and manifests:
+                  launcher = manifests[0]
+              if launcher:
+                  assets = os.path.join(os.path.dirname(launcher), 'assets')
+              else:
+                  assets = os.path.join(root, 'app', 'src', 'main', 'assets')
+              os.makedirs(assets, exist_ok=True)
+              target = os.path.join(assets, 'uid.json')
+              with open(target, 'w', encoding='utf-8') as f:
+                  json.dump({'uid': uid}, f, indent=2)
+              patched.append(target)
+              print('[UID] uid.json tidak ditemukan di base project — dibuat baru: %s' % target)
+
+          print('[UID] Inject UID "%s" ke %d file:' % (uid, len(patched)))
+          for p in patched:
+              print('        - %s' % p)
+          PYEOF
+
+      # ── Tema icon preset (tetap didukung — diabaikan bila icon custom) ──
+      - name: Inject icon tema preset
+        env:
+          PROJECT_ROOT: ${{ steps.detect.outputs.root }}
+          THEME: ${{ inputs.theme }}
+          ICON_URL: ${{ inputs.icon_url }}
+          ICON_PATH: ${{ inputs.icon_path }}
+        run: |
+          if [ -z "$THEME" ] || [ "$THEME" = "default" ]; then
+            echo "Tema default / kosong — skip inject icon preset"
+            exit 0
+          fi
+          if [ -n "$ICON_URL" ] || [ -n "$ICON_PATH" ]; then
+            echo "Icon custom terdeteksi — tema preset diabaikan (PRD #3)"
+            exit 0
+          fi
+          ICONS_DIR="icons"
+          if [ ! -d "$ICONS_DIR/$THEME" ]; then
+            echo "Folder icon $ICONS_DIR/$THEME tidak ditemukan, skip"
+            exit 0
+          fi
+
+          find "$PROJECT_ROOT" -type d -name res | grep "src/main/res$" | while IFS= read -r RES_DIR; do
+            ls "$RES_DIR"/mipmap-* >/dev/null 2>&1 || continue
+            echo "Inject icon tema '$THEME' → $RES_DIR"
+            for DENSITY in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
+              SRC="$ICONS_DIR/$THEME/mipmap-$DENSITY"
+              DST="$RES_DIR/mipmap-$DENSITY"
+              if [ -d "$SRC" ] && [ -d "$DST" ]; then
+                cp -f "$SRC"/*.png "$DST"/ 2>/dev/null || true
+              fi
+            done
+            # Hapus adaptive-icon xml yang meng-override PNG, supaya icon tema
+            # benar-benar dipakai di Android 8+ (konsistensi PRD #3)
+            if [ -d "$RES_DIR/mipmap-anydpi-v26" ]; then
+              for XML in "$RES_DIR"/mipmap-anydpi-v26/*.xml; do
+                [ -f "$XML" ] || continue
+                STEM=$(basename "$XML" .xml)
+                for D in "$RES_DIR"/mipmap-*; do
+                  if [ -f "$D/$STEM.png" ]; then
+                    rm -f "$XML"
+                    echo "  Hapus adaptive override: $STEM.xml"
+                    break
+                  fi
+                done
+              done
+            fi
+          done
+          echo "Done inject icon tema: $THEME"
+
+      - name: Install Pillow
+        run: |
+          python3 -m pip install --quiet --disable-pip-version-check pillow
+          python3 -c "import PIL; print('Pillow', PIL.__version__)"
+
+      # ── PRD #3 — Icon custom: download foto user → semua density + adaptive ──
+      - name: Inject icon custom (upload user)
+        env:
+          PROJECT_ROOT: ${{ steps.detect.outputs.root }}
+          ICON_URL: ${{ inputs.icon_url }}
+          ICON_PATH: ${{ inputs.icon_path }}
+          ICON_SRC: /tmp/custom_icon_src
+        run: |
+          if [ -z "$ICON_URL" ] && [ -z "$ICON_PATH" ]; then
+            echo "Tidak ada icon custom — pakai tema preset"
+            exit 0
+          fi
+
+          # ── JALUR UTAMA: icon sudah di-commit server ke repo builder ──────
+          ICON_SRC=""
+          if [ -n "$ICON_PATH" ] && [ -f "$ICON_PATH" ]; then
+            echo "Icon custom dari repo builder: $ICON_PATH"
+            cp -f "$ICON_PATH" /tmp/custom_icon_src
+            ICON_SRC=/tmp/custom_icon_src
+          elif [ -n "$ICON_PATH" ]; then
+            echo "::warning::icon_path '$ICON_PATH' tidak ada di checkout — fallback ke URL"
+          fi
+
+          # ── FALLBACK: download icon dari server panel ─────────────────────
+          if [ -z "$ICON_SRC" ] && [ -n "$ICON_URL" ]; then
+            echo "Download icon custom dari server: $ICON_URL"
+            HTTP_CODE=$(curl -sL --max-time 120 --retry 2 -o /tmp/custom_icon_src -w "%{http_code}" "$ICON_URL")
+            SIZE=$(stat -c%s /tmp/custom_icon_src 2>/dev/null || echo 0)
+            echo "HTTP $HTTP_CODE — $SIZE bytes"
+            if [ "$HTTP_CODE" != "200" ]; then
+              echo "::error::Gagal download icon custom (HTTP $HTTP_CODE). Cek PUBLIC_BASE_URL di server — harus alamat publik lengkap dengan port (contoh: http://papsky.queen-official.com:2113), bukan domain panel Pterodactyl."
+              exit 1
+            fi
+            ICON_SRC=/tmp/custom_icon_src
+          fi
+
+          if [ -z "$ICON_SRC" ]; then
+            echo "::error::Icon custom tidak tersedia (repo & URL gagal)"
+            exit 1
+          fi
+          python3 - <<'PYEOF'
+          import os, re, glob
+          from PIL import Image, ImageDraw
+
+          SRC = os.environ.get('ICON_SRC', '/tmp/custom_icon_src')
+          root = os.environ.get('PROJECT_ROOT', '')
+
+          # ── HOTFIX build gagal #21 ─────────────────────────────────────
+          # Kemarin URL icon nyamber ke halaman login panel Pterodactyl →
+          # HTML di-download sebagai .png → Pillow "cannot identify image
+          # file". Sekarang isi file divalidasi dengan pesan error jelas.
+          with open(SRC, 'rb') as f:
+              head = f.read(512)
+          stripped = head.lstrip().lower()
+          if stripped.startswith(b'<!doctype') or stripped.startswith(b'<html') or b'<body' in stripped:
+              raise SystemExit(
+                  '[ICON-CUSTOM] Server membalas HTML, bukan file gambar!\n'
+                  '  → Cek PUBLIC_BASE_URL di server: harus alamat publik app Node\n'
+                  '    LENGKAP DENGAN PORT, contoh: http://papsky.queen-official.com:2113\n'
+                  '    (alamat https tanpa port malah nyamber ke halaman panel Pterodactyl)')
+          sig = head[:16]
+          if not (sig.startswith(b'\x89PNG') or
+                  sig.startswith(b'\xff\xd8\xff') or
+                  (sig[:4] == b'RIFF' and sig[8:12] == b'WEBP') or
+                  sig.startswith(b'GIF8') or
+                  sig.startswith(b'BM') or
+                  sig[4:8] == b'ftyp'):
+              raise SystemExit('[ICON-CUSTOM] File bukan gambar valid (magic bytes tidak dikenali)')
+
+          # Kompatibel Pillow 9.x s/d 11.x
+          try:
+              RESAMPLE = Image.Resampling.LANCZOS
+          except AttributeError:
+              RESAMPLE = Image.LANCZOS
+
+          try:
+              img = Image.open(SRC)
+              img.load()
+          except Exception as e:
+              raise SystemExit('[ICON-CUSTOM] File bukan gambar valid: %s' % e)
+          src = img.convert('RGBA')
+          print('[ICON-CUSTOM] Gambar sumber: %dx%d %s' % (src.size[0], src.size[1], img.mode))
+
+          # Cari manifest launcher → nama resource icon yang benar
+          manifests = [p for p in glob.glob(
+              os.path.join(root, '**', 'src', 'main', 'AndroidManifest.xml'), recursive=True)
+              if os.sep + 'build' + os.sep not in p]
+          launcher = None
+          for m in manifests:
+              try:
+                  if 'android.intent.category.LAUNCHER' in open(m, encoding='utf-8', errors='ignore').read():
+                      launcher = m
+                      break
+              except Exception:
+                  pass
+          if launcher is None and manifests:
+              launcher = manifests[0]
+          if launcher is None:
+              raise SystemExit('[ICON-CUSTOM] AndroidManifest.xml tidak ditemukan')
+
+          manifest = open(launcher, encoding='utf-8', errors='ignore').read()
+          m_icon  = re.search(r'<application[^>]*?android:icon\s*=\s*"@(mipmap|drawable)/([A-Za-z0-9_]+)"', manifest, re.S)
+          if not m_icon:
+              m_icon = re.search(r'android:icon\s*=\s*"@(mipmap|drawable)/([A-Za-z0-9_]+)"', manifest)
+          m_round = re.search(r'android:roundIcon\s*=\s*"@(mipmap|drawable)/([A-Za-z0-9_]+)"', manifest)
+
+          icon_type  = m_icon.group(1) if m_icon else 'mipmap'
+          icon_name  = m_icon.group(2) if m_icon else 'ic_launcher'
+          round_type = m_round.group(1) if m_round else 'mipmap'
+          round_name = m_round.group(2) if m_round else None
+          if round_name == icon_name:
+              round_name = None
+
+          res = os.path.join(os.path.dirname(launcher), 'res')
+          if not os.path.isdir(res):
+              res = os.path.join(root, 'app', 'src', 'main', 'res')
+
+          DENSITIES = {'mdpi': 48, 'hdpi': 72, 'xhdpi': 96, 'xxhdpi': 144, 'xxxhdpi': 192}
+          FG_SIZES  = {'mdpi': 108, 'hdpi': 162, 'xhdpi': 216, 'xxhdpi': 324, 'xxxhdpi': 432}
+          SS = 4  # supersampling → hasil tajam, tidak pixelated (PRD #3)
+
+          def crop_fill(image, size):
+              w, h = image.size
+              s = min(w, h)
+              left, top = (w - s) // 2, (h - s) // 2
+              return image.crop((left, top, left + s, top + s)).resize((size, size), RESAMPLE)
+
+          def masked_icon(size, shape):
+              big = size * SS
+              base = crop_fill(src, big)
+              mask = Image.new('L', (big, big), 0)
+              draw = ImageDraw.Draw(mask)
+              if shape == 'round':
+                  draw.ellipse([0, 0, big - 1, big - 1], fill=255)
+              else:
+                  draw.rounded_rectangle([0, 0, big - 1, big - 1], radius=int(big * 0.175), fill=255)
+              out = Image.new('RGBA', (big, big), (0, 0, 0, 0))
+              out.paste(base, (0, 0), mask)
+              return out.resize((size, size), RESAMPLE)
+
+          written = []
+          for d, size in DENSITIES.items():
+              # legacy launcher — persegi sudut melengkung
+              legacy_dir = os.path.join(res, icon_type + '-' + d)
+              os.makedirs(legacy_dir, exist_ok=True)
+              p = os.path.join(legacy_dir, icon_name + '.png')
+              masked_icon(size, 'rounded').save(p)
+              written.append(p)
+              # round icon — bulat (launcher yang mendukung round icon)
+              if round_name:
+                  rdir = os.path.join(res, round_type + '-' + d)
+                  os.makedirs(rdir, exist_ok=True)
+                  p2 = os.path.join(rdir, round_name + '.png')
+                  masked_icon(size, 'round').save(p2)
+                  written.append(p2)
+              # adaptive foreground/background (Android 8+)
+              mip = os.path.join(res, 'mipmap-' + d)
+              os.makedirs(mip, exist_ok=True)
+              for nm in {icon_name, round_name or icon_name}:
+                  crop_fill(src, FG_SIZES[d]).save(os.path.join(mip, nm + '_fg.png'))
+                  Image.new('RGBA', (FG_SIZES[d], FG_SIZES[d]), (255, 255, 255, 255)).save(os.path.join(mip, nm + '_bg.png'))
+                  written.append(os.path.join(mip, nm + '_fg.png'))
+                  written.append(os.path.join(mip, nm + '_bg.png'))
+
+          ADAPTIVE = ('<?xml version="1.0" encoding="utf-8"?>\n'
+                      '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+                      '    <background android:drawable="@mipmap/%(name)s_bg"/>\n'
+                      '    <foreground android:drawable="@mipmap/%(name)s_fg"/>\n'
+                      '</adaptive-icon>\n')
+          anydpi = os.path.join(res, 'mipmap-anydpi-v26')
+          os.makedirs(anydpi, exist_ok=True)
+          for nm in {icon_name, round_name or icon_name}:
+              xp = os.path.join(anydpi, nm + '.xml')
+              with open(xp, 'w', encoding='utf-8') as f:
+                  f.write(ADAPTIVE % {'name': nm})
+              written.append(xp)
+
+          print('[ICON-CUSTOM] Manifest : %s' % launcher)
+          print('[ICON-CUSTOM] Icon     : @%s/%s' % (icon_type, icon_name))
+          if round_name:
+              print('[ICON-CUSTOM] Round    : @%s/%s' % (round_type, round_name))
+          print('[ICON-CUSTOM] %d file icon ditulis (mdpi→xxxhdpi + adaptive)' % len(written))
+          PYEOF
+
+      - name: Notify server — building
+        run: |
+          [ -z "${{ inputs.callback_url }}" ] && exit 0
+          CACHED="${{ steps.gradle-cache.outputs.cache-hit }}"
+          curl -s -X POST "${{ inputs.callback_url }}" \
+            -H "Content-Type: application/json" \
+            -d "{\"job_id\":\"${{ inputs.job_id }}\",\"log_lines\":[\"[GRADLE] Memulai assembleRelease... (cache: ${CACHED})\"]}" || true
+
+      - name: Grant gradlew permission
+        run: chmod +x "${{ steps.detect.outputs.root }}/gradlew"
+
+      - name: Normalize PNG icons
+        env:
+          PROJECT_ROOT: ${{ steps.detect.outputs.root }}
+        run: |
+          python3 - <<'PYEOF'
+          import os
+          from PIL import Image
+
+          root = os.environ['PROJECT_ROOT']
+          fixed = 0
+          for dirpath, _dirs, files in os.walk(root):
+              if os.sep + 'build' + os.sep in dirpath:
+                  continue
+              for f in files:
+                  if not f.endswith('.png'):
+                      continue
+                  p = os.path.join(dirpath, f)
+                  try:
+                      img = Image.open(p)
+                      if img.mode not in ('RGB', 'RGBA'):
+                          img = img.convert('RGBA')
+                          img.save(p, 'PNG')
+                          fixed += 1
+                          print('Fixed:', p)
+                  except Exception as e:
+                      print('Skip:', p, e)
+          print('Total fixed:', fixed)
+          PYEOF
+
+      - name: Build APK
+        working-directory: ${{ steps.detect.outputs.root }}
+        run: |
+          set -o pipefail
+          # JVM headroom lebih besar → kompilasi lebih cepat
+          grep -q "org.gradle.jvmargs" gradle.properties 2>/dev/null \
+            || echo "org.gradle.jvmargs=-Xmx2048m -XX:MaxMetaspaceSize=512m" >> gradle.properties
+          BUILD_START=$(date +%s)
+          ./gradlew assembleRelease --no-daemon --build-cache --parallel --stacktrace 2>&1 | tee /tmp/gradle_output.txt
+          BUILD_END=$(date +%s)
+          echo "[GRADLE] Build selesai dalam $((BUILD_END - BUILD_START)) detik" | tee -a /tmp/gradle_output.txt
+
+      - name: Send gradle logs to server
+        if: always()
+        run: |
+          [ -z "${{ inputs.callback_url }}" ] && exit 0
+          if [ -f /tmp/gradle_output.txt ]; then
+            LOGS=$(tail -30 /tmp/gradle_output.txt | python3 -c "import sys,json; print(json.dumps(sys.stdin.read().split('\n')))")
+          else
+            LOGS='["[GRADLE] Tidak ada output log"]'
+          fi
+          curl -s -X POST "${{ inputs.callback_url }}" \
+            -H "Content-Type: application/json" \
+            -d "{\"job_id\":\"${{ inputs.job_id }}\",\"log_lines\":$LOGS}" || true
+
+      - name: Find APK output
+        id: findapk
+        working-directory: ${{ steps.detect.outputs.root }}
+        run: |
+          APK=$(find . -name "*.apk" -path "*/release/*" | head -1)
+          if [ -z "$APK" ]; then
+            APK=$(find . -name "*.apk" | head -1)
+          fi
+          if [ -z "$APK" ]; then
+            echo "APK tidak ditemukan"
+            exit 1
+          fi
+          APK="${APK#./}"
+          echo "apk_path=$APK" >> "$GITHUB_OUTPUT"
+          echo "APK found: $APK"
+
+      - name: Push APK ke server
+        run: |
+          [ -z "${{ inputs.callback_url }}" ] && exit 0
+          APK_FULL="${{ steps.detect.outputs.root }}/${{ steps.findapk.outputs.apk_path }}"
+          PUSH_URL="${{ inputs.callback_url }}/apk"
+          echo "Uploading ke: $PUSH_URL"
+          HTTP_CODE=$(curl -s -o /tmp/push_response.txt -w "%{http_code}" \
+            --max-time 300 --retry 3 --retry-delay 5 \
+            -X POST "$PUSH_URL" \
+            -F "job_id=${{ inputs.job_id }}" \
+            -F "apk=@${APK_FULL};type=application/vnd.android.package-archive") || true
+          echo "HTTP: $HTTP_CODE"
+          cat /tmp/push_response.txt || true
+          exit 0
+
+      - name: Upload APK artifact (fallback)
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-release-${{ inputs.job_id }}
+          path: ${{ steps.detect.outputs.root }}/${{ steps.findapk.outputs.apk_path }}
+          retention-days: 3
+
+      - name: Notify server — success
+        if: success()
+        run: |
+          [ -z "${{ inputs.callback_url }}" ] && exit 0
+          curl -s -X POST "${{ inputs.callback_url }}" \
+            -H "Content-Type: application/json" \
+            -d "{\"job_id\":\"${{ inputs.job_id }}\",\"status\":\"success\",\"download_path\":\"/api/native/artifact/${{ inputs.job_id }}\",\"log_lines\":[\"[GITHUB] Build berhasil! APK siap didownload.\"]}" || true
+
+      - name: Notify server — failed
+        if: failure()
+        run: |
+          [ -z "${{ inputs.callback_url }}" ] && exit 0
+          if [ -f /tmp/gradle_output.txt ]; then
+            ERROR_MSG=$(tail -5 /tmp/gradle_output.txt | tr '\n' ' ' | cut -c1-300)
+          else
+            ERROR_MSG="Build gagal sebelum Gradle jalan"
+          fi
+          python3 -c "
+          import json,sys
+          print(json.dumps({'job_id':sys.argv[1],'status':'failed','error':sys.argv[2],
+                            'log_lines':['[ERROR] '+sys.argv[2]]}))
+          " "${{ inputs.job_id }}" "$ERROR_MSG" > /tmp/payload.json
+          curl -s -X POST "${{ inputs.callback_url }}" \
+            -H "Content-Type: application/json" \
+            --data-binary @/tmp/payload.json || true
 
